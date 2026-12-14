@@ -2,7 +2,7 @@
  * Geometry for outline anchors on a PDF page (PDF user space: origin bottom-left,
  * rects are [x1, y1, x2, y2] with y2 the top). Pure — unit-tested.
  */
-import type { PdfChar } from "./text";
+import { getRangeRects, type PdfChar } from "./text.ts";
 
 export type Rect = number[];
 
@@ -25,6 +25,44 @@ export function paragraphRange(chars: PdfChar[], start: number, end: number, max
   let e = end;
   while (e < chars.length - 1 && !chars[e].paragraphBreakAfter && e - end < maxChars / 2) e++;
   return [s, e];
+}
+
+/**
+ * Box of the paragraph [ps, pe] around the quote [qs, qe], limited to the lines that read
+ * continuously with the quote's first line. A paragraph that continues from the bottom of one
+ * column to the top of the next (or jumps over a figure) is cut at that jump, so the box never
+ * spans both columns of a two-column page.
+ */
+export function paragraphBox(chars: PdfChar[], ps: number, pe: number, qs: number, qe: number): Rect | null {
+  // Same per-line rects as the highlighted quote, so the box always contains it
+  const lines: { start: number; end: number; rect: Rect }[] = [];
+  let s = ps;
+  for (let i = ps; i <= pe && i < chars.length; i++) {
+    if (!(chars[i].lineBreakAfter || i === pe)) continue;
+    const rect = getRangeRects(chars, s, i)[0];
+    if (rect) lines.push({ start: s, end: i, rect });
+    s = i + 1;
+  }
+  if (!lines.length) return null;
+  let k = lines.findIndex((l) => l.end >= qs && l.start <= qe);
+  if (k === -1) k = 0;
+  let kEnd = k;
+  while (kEnd < lines.length - 1 && lines[kEnd + 1].start <= qe) kEnd++;
+  // `b` continues the text block of `a`: below it, close, and overlapping horizontally
+  const sameBlock = (a: Rect, b: Rect) => {
+    const h = Math.max(a[3] - a[1], b[3] - b[1], 1);
+    const overlapX = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+    return overlapX > 0 && b[3] <= a[3] - h * 0.3 && a[1] - b[3] < h * 1.5;
+  };
+  // ...and is not an indented first line (a paragraph break the text layer missed)
+  const follows = (a: Rect, b: Rect) => sameBlock(a, b) && b[0] - a[0] <= Math.max(a[3] - a[1], 1) * 0.8;
+  let lo = k;
+  let hi = k;
+  // The quote's own lines stay together within the column it starts in
+  while (hi < kEnd && sameBlock(lines[hi].rect, lines[hi + 1].rect)) hi++;
+  while (lo > 0 && follows(lines[lo - 1].rect, lines[lo].rect)) lo--;
+  while (hi < lines.length - 1 && follows(lines[hi].rect, lines[hi + 1].rect)) hi++;
+  return unionRects(lines.slice(lo, hi + 1).map((l) => l.rect));
 }
 
 export interface Line {

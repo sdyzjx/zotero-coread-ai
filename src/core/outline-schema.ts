@@ -49,6 +49,8 @@ export interface PaperOutline {
   relations: OutlineRelation[];
   model: string;
   created: number;
+  /** Key of the PDF attachment the outline was generated from (anchors fit that file only). */
+  attachmentKey?: string;
 }
 
 export interface SectionDef {

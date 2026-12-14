@@ -13,7 +13,7 @@ import { getPageLabel } from "../reader-utils";
 import type { ContextTracker, PaperContext } from "../context";
 import { resolveAnchor, type AnchorRegion, type OutlineService, type OutlineState } from "../outline";
 import { RELATION_LABELS, flattenOutline, type OutlineAnchor, type OutlineNode, type OutlineSection, type PaperOutline } from "../outline-schema";
-import { paperKey } from "../paper";
+import { paperKey, type PaperRef } from "../paper";
 import { findReader, waive } from "../reader-utils";
 import { ensureStylesheet, h } from "./dom";
 import { logoMark } from "./mark";
@@ -267,7 +267,8 @@ export class OutlineGutter {
   private attach(ctx: PaperContext | null): void {
     const reader = ctx?.source === "reader" && ctx.attachmentID ? findReader(ctx.attachmentID) : null;
     const isPdf = reader && (reader.type === "pdf" || reader._type === "pdf" || !reader.type);
-    const sameKey = ctx && this.ctx && paperKey(ctx.ref) === paperKey(this.ctx.ref);
+    // Same paper in another reader (e.g. its second PDF): regions and guides belong to the old one
+    const sameKey = ctx && this.ctx && paperKey(ctx.ref) === paperKey(this.ctx.ref) && (isPdf ? reader : null) === this.reader;
     this.ctx = isPdf ? ctx : null;
     this.reader = isPdf ? reader : null;
     if (!sameKey) {
@@ -510,7 +511,7 @@ export class OutlineGutter {
         head.append(this.btn("⊟", "全部折叠 / 展开", () => this.toggleAll()));
       }
       if (state.status === "ready" || state.status === "error") {
-        head.append(this.btn("↻", "重新分析文章脉络", () => this.ctx && this.service.generate(this.ctx.ref, true)));
+        head.append(this.btn("↻", "重新分析文章脉络", () => this.ctx && this.service.generate(this.ctx.ref, true, this.readerAttachment()?.ref)));
       }
       head.append(this.btn("‹", "收起（点击左边缘的「脉络」标签或阅读器工具栏的脉络按钮重新展开）", () => this.setExpanded(false)));
       this.headEl = head;
@@ -546,9 +547,16 @@ export class OutlineGutter {
       this.progress = null;
       if (state.status === "error") {
         status = h(doc, "div", { class: "zpo-status zpo-error" }, [h(doc, "div", { text: state.message })]);
+      } else if (state.status === "ready" && this.otherPdf(state.outline)) {
+        const go = h(doc, "button", { class: "zpo-go", text: "为当前 PDF 重新生成" });
+        go.addEventListener("click", () => this.ctx && this.service.generate(this.ctx.ref, true, this.readerAttachment()?.ref));
+        status = h(doc, "div", { class: "zpo-status" }, [
+          h(doc, "div", { text: "这份脉络是根据该文献的另一个 PDF 生成的，页码和原文定位可能对不上，文中重点已隐藏。" }),
+          go,
+        ]);
       } else if (state.status === "idle") {
         const go = h(doc, "button", { class: "zpo-go", text: "生成文章脉络" });
-        go.addEventListener("click", () => this.ctx && this.service.generate(this.ctx.ref));
+        go.addEventListener("click", () => this.ctx && this.service.generate(this.ctx.ref, false, this.readerAttachment()?.ref));
         status = h(doc, "div", { class: "zpo-status" }, [
           h(doc, "div", { text: "梳理摘要 → 背景 → 问题 → 相关工作 → Gap → 方法 → 实验 → 结果 → 结论，点击即可跳转到原文。" }),
           go,
@@ -991,15 +999,29 @@ export class OutlineGutter {
     if (this.ctx) this.render(this.service.state(this.ctx.ref));
   }
 
+  /** The PDF open in the current reader, as a ref for generating its outline. */
+  private readerAttachment(): { ref: PaperRef; key: string } | null {
+    const id = this.ctx?.attachmentID;
+    const att = id ? Zotero.Items.get(id) : null;
+    return att ? { ref: { libraryID: att.libraryID, itemKey: att.key }, key: att.key } : null;
+  }
+
+  /** The outline was generated from a different PDF of this paper than the one open now. */
+  private otherPdf(o: PaperOutline | null): boolean {
+    const att = o?.attachmentKey ? this.readerAttachment() : null;
+    return !!att && att.key !== o!.attachmentKey;
+  }
+
   /** Show / update / remove the marks layer to match the toggle and the current outline. */
   private syncMarks(): void {
     const o = this.outline;
     const ready = !!this.ctx && !!o && this.service.state(this.ctx.ref).status === "ready";
-    if (!ready || !this.marksOn() || !this.reader) {
+    if (!ready || !this.marksOn() || !this.reader || this.otherPdf(o)) {
       this.removeMarks();
       return;
     }
-    const key = `${paperKey(this.ctx!.ref)}|${o!.created}`;
+    // Per attachment: regions are resolved against the PDF open in this reader
+    const key = `${paperKey(this.ctx!.ref)}|${o!.created}|${this.ctx!.attachmentID}`;
     if (this.marks?.key === key) return;
     this.removeMarks();
     void this.buildMarks(key, o!);
@@ -1018,22 +1040,27 @@ export class OutlineGutter {
   }
 
   /**
-   * Resolve every node's anchors to key blocks + key sentences (in outline order). A block that
-   * overlaps one already shown is skipped, so a repeated passage shows its first node only.
+   * Resolve every node's anchors to key blocks + key sentences (in outline order). Several nodes
+   * often quote different sentences of one paragraph (the abstract roles always do): each keeps
+   * its key sentence, and only the shared block is drawn once. A sentence (or figure) that is
+   * already marked shows its first node only.
    */
   private async buildMarks(key: string, o: PaperOutline): Promise<void> {
     const token = ++this.marksToken;
     const reader = this.reader;
-    const found: { region: AnchorRegion; color: string; nodeId: string }[] = [];
+    const found: { region: AnchorRegion; color: string; nodeId: string; block: boolean }[] = [];
+    const span = (r: AnchorRegion) => (r.focus.length ? unionRect(r.focus) : r.box!);
     for (const f of flattenOutline(o)) {
       for (const a of f.node.anchors) {
         if (!a.quote && !a.figure) continue;
         const region = await resolveAnchor(reader, a);
         if (token !== this.marksToken || reader !== this.reader) return;
         if (!region?.box) continue;
-        const dup = found.some((x) => x.region.pageIndex === region.pageIndex && overlapRatio(x.region.box!, region.box!) > 0.5);
+        const samePage = found.filter((x) => x.region.pageIndex === region.pageIndex);
+        const dup = samePage.some((x) => !!x.region.focus.length === !!region.focus.length && overlapRatio(span(x.region), span(region)) > 0.5);
         if (dup) continue;
-        found.push({ region, color: this.colorOf(f.node.id), nodeId: f.node.id });
+        const block = !samePage.some((x) => x.block && overlapRatio(x.region.box!, region.box!) > 0.5);
+        found.push({ region, color: this.colorOf(f.node.id), nodeId: f.node.id, block });
       }
     }
     if (token !== this.marksToken) return;
@@ -1058,6 +1085,7 @@ export class OutlineGutter {
       const g = mk("g", { class: "zpo-mark-item" });
       g.style.setProperty("--zpo-guide", f.color);
       const box = mk("rect", { class: "zpo-mark-block", rx: "4", ry: "4" });
+      if (!f.block) box.style.display = "none";
       const focus = f.region.focus.slice(0, 16).map(() => mk("rect", { class: "zpo-mark-focus", rx: "2", ry: "2" }));
       const lines = f.region.focus.slice(0, 16).map(() => mk("line", { class: "zpo-mark-line" }));
       g.append(box, ...focus, ...lines);
@@ -1257,8 +1285,12 @@ export class OutlineGutter {
       const fr = from.getBoundingClientRect();
       const sx = fr.right + 3;
       const sy = Math.max(g.view.top + 4, Math.min(g.view.bottom - 4, fr.top + Math.min(11, fr.height / 2)));
-      const ex = bx - 3;
-      const ey = Math.max(by + 4, Math.min(by + bh - 4, Math.max(g.view.top + 12, Math.min(g.view.bottom - 12, by + Math.min(14, bh / 2)))));
+      // End at the key sentence (its first line), else at the top of the block
+      const fb = guide.focus[0];
+      const ex = fb ? fb.left - 3 : bx - 3;
+      const ey = fb
+        ? Math.max(g.view.top + 4, Math.min(g.view.bottom - 4, (fb.top + fb.bottom) / 2))
+        : Math.max(by + 4, Math.min(by + bh - 4, Math.max(g.view.top + 12, Math.min(g.view.bottom - 12, by + Math.min(14, bh / 2)))));
       const dx = Math.max(24, (ex - sx) * 0.5);
       path.setAttribute("d", `M ${sx} ${sy} C ${sx + dx} ${sy}, ${ex - dx} ${ey}, ${ex} ${ey}`);
       const draw = Math.min(1, t / 420);
@@ -1665,6 +1697,10 @@ function cutHoles(el: HTMLElement, boxes: Box[]): void {
 }
 
 /** Intersection area over the smaller box's area (rects in PDF space). */
+function unionRect(rects: number[][]): number[] {
+  return [Math.min(...rects.map((r) => r[0])), Math.min(...rects.map((r) => r[1])), Math.max(...rects.map((r) => r[2])), Math.max(...rects.map((r) => r[3]))];
+}
+
 function overlapRatio(a: number[], b: number[]): number {
   const w = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
   const hh = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);

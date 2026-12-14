@@ -17,7 +17,7 @@ import {
   type OutlineAnchor,
   type PaperOutline,
 } from "./outline-schema";
-import { figureRegion, paragraphRange, unionRects, type Rect } from "./outline-geometry";
+import { figureRegion, paragraphBox, paragraphRange, unionRects, type Rect } from "./outline-geometry";
 import { getItem, getMainAttachment, getPaperText, paperKey, paperMetadata, type PaperRef } from "./paper";
 import { getPageData } from "./reader-utils";
 import { charsText } from "./annotate";
@@ -41,7 +41,7 @@ const KV_PREFIX = "outline:v1:";
 export class OutlineService {
   readonly changes = new Emitter<OutlineChange>();
   private states = new Map<string, OutlineState>();
-  private queue: { ref: PaperRef; force: boolean }[] = [];
+  private queue: { ref: PaperRef; force: boolean; attachment?: PaperRef }[] = [];
   private running = false;
   private disposed = false;
   private current: { key: string; ctrl: AbortController } | null = null;
@@ -75,14 +75,15 @@ export class OutlineService {
     return this.state(ref);
   }
 
-  generate(ref: PaperRef, force = false): void {
+  /** `attachment`: the PDF to analyse (the one open in the reader); default: the paper's first PDF. */
+  generate(ref: PaperRef, force = false, attachment?: PaperRef): void {
     const key = paperKey(ref);
     if (this.queue.some((q) => paperKey(q.ref) === key)) return;
     const st = this.state(ref);
     if (st.status === "loading") return;
     this.set(ref, { status: "loading", stage: this.running ? "排队中…" : "读取全文…", started: Date.now() });
     // The paper the user is looking at goes first
-    this.queue.unshift({ ref, force });
+    this.queue.unshift({ ref, force, attachment });
     void this.pump();
   }
 
@@ -106,11 +107,11 @@ export class OutlineService {
     this.running = true;
     try {
       while (this.queue.length) {
-        const { ref } = this.queue.shift()!;
+        const { ref, attachment } = this.queue.shift()!;
         const job = { key: paperKey(ref), ctrl: new AbortController() };
         this.current = job;
         try {
-          const outline = await this.run(ref, job.ctrl.signal);
+          const outline = await this.run(ref, job.ctrl.signal, attachment);
           if (job.ctrl.signal.aborted) continue;
           await kvSet(KV_PREFIX + paperKey(ref), JSON.stringify(outline));
           this.set(ref, { status: "ready", outline });
@@ -128,15 +129,18 @@ export class OutlineService {
     }
   }
 
-  private async run(ref: PaperRef, signal: AbortSignal): Promise<PaperOutline> {
+  private async run(ref: PaperRef, signal: AbortSignal, attachment?: PaperRef): Promise<PaperOutline> {
     const item = getItem(ref);
     if (!item) throw new Error("找不到该文献");
+    // Anchors (pages, quotes) only fit the PDF they were taken from: remember which one
+    const source = (attachment && getItem(attachment)) || item;
+    const attachmentKey = (await getMainAttachment(source))?.key;
     const started = Date.now();
     const stage = (s: string) => {
       if (!signal.aborted) this.set(ref, { status: "loading", stage: s, started });
     };
     stage("读取全文…");
-    const text = await getPaperText(item);
+    const text = await getPaperText(source);
     if (!text.pages.some((p) => p.trim())) throw new Error("没有可读取的全文（需要带文字层的 PDF）");
     const meta = paperMetadata(item);
     const settings = getSettings();
@@ -201,6 +205,7 @@ export class OutlineService {
         const outline = normalizeOutline(extractJson(reply), totalPages, modelId);
         stage("定位段落…");
         validateAnchors(outline, text.pages);
+        if (typeof attachmentKey === "string") outline.attachmentKey = attachmentKey;
         return outline;
       } catch (e) {
         lastErr = e;
@@ -269,10 +274,9 @@ export async function resolveAnchor(reader: any, anchor: OutlineAnchor): Promise
         const m = findQuote(chars, anchor.quote, index);
         if (m) {
           const [ps, pe] = paragraphRange(chars, m[0], m[1]);
-          const lines = getRangeRects(chars, ps, pe);
           region = {
             pageIndex,
-            box: unionRects(lines),
+            box: paragraphBox(chars, ps, pe, m[0], m[1]) ?? unionRects(getRangeRects(chars, ps, pe)),
             focus: getRangeRects(chars, m[0], m[1]),
             text: charsText(chars, m[0], m[1]),
             start: m[0],
@@ -282,7 +286,9 @@ export async function resolveAnchor(reader: any, anchor: OutlineAnchor): Promise
       }
     }
   } catch (e) {
+    // Not cached: the page may not be readable yet (viewer still loading), so try again next time
     Zotero.debug(`[ZoteroPi] outline anchor: ${e}`);
+    return region;
   }
   cache.set(key, region);
   return region;
