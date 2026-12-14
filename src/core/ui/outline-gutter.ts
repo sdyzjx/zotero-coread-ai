@@ -1263,8 +1263,12 @@ export class OutlineGutter {
       const fr = from.getBoundingClientRect();
       const sx = fr.right + 3;
       const sy = Math.max(g.view.top + 4, Math.min(g.view.bottom - 4, fr.top + Math.min(11, fr.height / 2)));
-      const ex = bx - 3;
-      const ey = Math.max(by + 4, Math.min(by + bh - 4, Math.max(g.view.top + 12, Math.min(g.view.bottom - 12, by + Math.min(14, bh / 2)))));
+      // End at the key sentence (its first line), else at the top of the block
+      const fb = guide.focus[0];
+      const ex = fb ? fb.left - 3 : bx - 3;
+      const ey = fb
+        ? Math.max(g.view.top + 4, Math.min(g.view.bottom - 4, (fb.top + fb.bottom) / 2))
+        : Math.max(by + 4, Math.min(by + bh - 4, Math.max(g.view.top + 12, Math.min(g.view.bottom - 12, by + Math.min(14, bh / 2)))));
       const dx = Math.max(24, (ex - sx) * 0.5);
       path.setAttribute("d", `M ${sx} ${sy} C ${sx + dx} ${sy}, ${ex - dx} ${ey}, ${ex} ${ey}`);
       const draw = Math.min(1, t / 420);
