@@ -1,6 +1,6 @@
 {
   "name": "zotero-coread-ai",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "description": "CoRead AI (AI 伴读): co-read papers with AI in Zotero — attention-guiding outline, in-context questions and annotations; DeepSeek, Claude Code, Codex or Antigravity",
   "type": "module",
