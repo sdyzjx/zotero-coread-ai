@@ -13,7 +13,7 @@ import { getPageLabel } from "../reader-utils";
 import type { ContextTracker, PaperContext } from "../context";
 import { resolveAnchor, type AnchorRegion, type OutlineService, type OutlineState } from "../outline";
 import { RELATION_LABELS, flattenOutline, type OutlineAnchor, type OutlineNode, type OutlineSection, type PaperOutline } from "../outline-schema";
-import { paperKey } from "../paper";
+import { paperKey, type PaperRef } from "../paper";
 import { findReader, waive } from "../reader-utils";
 import { ensureStylesheet, h } from "./dom";
 import { logoMark } from "./mark";
@@ -267,7 +267,8 @@ export class OutlineGutter {
   private attach(ctx: PaperContext | null): void {
     const reader = ctx?.source === "reader" && ctx.attachmentID ? findReader(ctx.attachmentID) : null;
     const isPdf = reader && (reader.type === "pdf" || reader._type === "pdf" || !reader.type);
-    const sameKey = ctx && this.ctx && paperKey(ctx.ref) === paperKey(this.ctx.ref);
+    // Same paper in another reader (e.g. its second PDF): regions and guides belong to the old one
+    const sameKey = ctx && this.ctx && paperKey(ctx.ref) === paperKey(this.ctx.ref) && (isPdf ? reader : null) === this.reader;
     this.ctx = isPdf ? ctx : null;
     this.reader = isPdf ? reader : null;
     if (!sameKey) {
@@ -510,7 +511,7 @@ export class OutlineGutter {
         head.append(this.btn("⊟", "全部折叠 / 展开", () => this.toggleAll()));
       }
       if (state.status === "ready" || state.status === "error") {
-        head.append(this.btn("↻", "重新分析文章脉络", () => this.ctx && this.service.generate(this.ctx.ref, true)));
+        head.append(this.btn("↻", "重新分析文章脉络", () => this.ctx && this.service.generate(this.ctx.ref, true, this.readerAttachment()?.ref)));
       }
       head.append(this.btn("‹", "收起（点击左边缘的「脉络」标签或阅读器工具栏的脉络按钮重新展开）", () => this.setExpanded(false)));
       this.headEl = head;
@@ -546,9 +547,16 @@ export class OutlineGutter {
       this.progress = null;
       if (state.status === "error") {
         status = h(doc, "div", { class: "zpo-status zpo-error" }, [h(doc, "div", { text: state.message })]);
+      } else if (state.status === "ready" && this.otherPdf(state.outline)) {
+        const go = h(doc, "button", { class: "zpo-go", text: "为当前 PDF 重新生成" });
+        go.addEventListener("click", () => this.ctx && this.service.generate(this.ctx.ref, true, this.readerAttachment()?.ref));
+        status = h(doc, "div", { class: "zpo-status" }, [
+          h(doc, "div", { text: "这份脉络是根据该文献的另一个 PDF 生成的，页码和原文定位可能对不上，文中重点已隐藏。" }),
+          go,
+        ]);
       } else if (state.status === "idle") {
         const go = h(doc, "button", { class: "zpo-go", text: "生成文章脉络" });
-        go.addEventListener("click", () => this.ctx && this.service.generate(this.ctx.ref));
+        go.addEventListener("click", () => this.ctx && this.service.generate(this.ctx.ref, false, this.readerAttachment()?.ref));
         status = h(doc, "div", { class: "zpo-status" }, [
           h(doc, "div", { text: "梳理摘要 → 背景 → 问题 → 相关工作 → Gap → 方法 → 实验 → 结果 → 结论，点击即可跳转到原文。" }),
           go,
@@ -991,15 +999,29 @@ export class OutlineGutter {
     if (this.ctx) this.render(this.service.state(this.ctx.ref));
   }
 
+  /** The PDF open in the current reader, as a ref for generating its outline. */
+  private readerAttachment(): { ref: PaperRef; key: string } | null {
+    const id = this.ctx?.attachmentID;
+    const att = id ? Zotero.Items.get(id) : null;
+    return att ? { ref: { libraryID: att.libraryID, itemKey: att.key }, key: att.key } : null;
+  }
+
+  /** The outline was generated from a different PDF of this paper than the one open now. */
+  private otherPdf(o: PaperOutline | null): boolean {
+    const att = o?.attachmentKey ? this.readerAttachment() : null;
+    return !!att && att.key !== o!.attachmentKey;
+  }
+
   /** Show / update / remove the marks layer to match the toggle and the current outline. */
   private syncMarks(): void {
     const o = this.outline;
     const ready = !!this.ctx && !!o && this.service.state(this.ctx.ref).status === "ready";
-    if (!ready || !this.marksOn() || !this.reader) {
+    if (!ready || !this.marksOn() || !this.reader || this.otherPdf(o)) {
       this.removeMarks();
       return;
     }
-    const key = `${paperKey(this.ctx!.ref)}|${o!.created}`;
+    // Per attachment: regions are resolved against the PDF open in this reader
+    const key = `${paperKey(this.ctx!.ref)}|${o!.created}|${this.ctx!.attachmentID}`;
     if (this.marks?.key === key) return;
     this.removeMarks();
     void this.buildMarks(key, o!);
