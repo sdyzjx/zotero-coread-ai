@@ -281,7 +281,9 @@ export async function resolveAnchor(reader: any, anchor: OutlineAnchor): Promise
       }
     }
   } catch (e) {
+    // Not cached: the page may not be readable yet (viewer still loading), so try again next time
     Zotero.debug(`[ZoteroPi] outline anchor: ${e}`);
+    return region;
   }
   cache.set(key, region);
   return region;
