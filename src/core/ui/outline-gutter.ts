@@ -1018,22 +1018,27 @@ export class OutlineGutter {
   }
 
   /**
-   * Resolve every node's anchors to key blocks + key sentences (in outline order). A block that
-   * overlaps one already shown is skipped, so a repeated passage shows its first node only.
+   * Resolve every node's anchors to key blocks + key sentences (in outline order). Several nodes
+   * often quote different sentences of one paragraph (the abstract roles always do): each keeps
+   * its key sentence, and only the shared block is drawn once. A sentence (or figure) that is
+   * already marked shows its first node only.
    */
   private async buildMarks(key: string, o: PaperOutline): Promise<void> {
     const token = ++this.marksToken;
     const reader = this.reader;
-    const found: { region: AnchorRegion; color: string; nodeId: string }[] = [];
+    const found: { region: AnchorRegion; color: string; nodeId: string; block: boolean }[] = [];
+    const span = (r: AnchorRegion) => (r.focus.length ? unionRect(r.focus) : r.box!);
     for (const f of flattenOutline(o)) {
       for (const a of f.node.anchors) {
         if (!a.quote && !a.figure) continue;
         const region = await resolveAnchor(reader, a);
         if (token !== this.marksToken || reader !== this.reader) return;
         if (!region?.box) continue;
-        const dup = found.some((x) => x.region.pageIndex === region.pageIndex && overlapRatio(x.region.box!, region.box!) > 0.5);
+        const samePage = found.filter((x) => x.region.pageIndex === region.pageIndex);
+        const dup = samePage.some((x) => !!x.region.focus.length === !!region.focus.length && overlapRatio(span(x.region), span(region)) > 0.5);
         if (dup) continue;
-        found.push({ region, color: this.colorOf(f.node.id), nodeId: f.node.id });
+        const block = !samePage.some((x) => x.block && overlapRatio(x.region.box!, region.box!) > 0.5);
+        found.push({ region, color: this.colorOf(f.node.id), nodeId: f.node.id, block });
       }
     }
     if (token !== this.marksToken) return;
@@ -1058,6 +1063,7 @@ export class OutlineGutter {
       const g = mk("g", { class: "zpo-mark-item" });
       g.style.setProperty("--zpo-guide", f.color);
       const box = mk("rect", { class: "zpo-mark-block", rx: "4", ry: "4" });
+      if (!f.block) box.style.display = "none";
       const focus = f.region.focus.slice(0, 16).map(() => mk("rect", { class: "zpo-mark-focus", rx: "2", ry: "2" }));
       const lines = f.region.focus.slice(0, 16).map(() => mk("line", { class: "zpo-mark-line" }));
       g.append(box, ...focus, ...lines);
@@ -1665,6 +1671,10 @@ function cutHoles(el: HTMLElement, boxes: Box[]): void {
 }
 
 /** Intersection area over the smaller box's area (rects in PDF space). */
+function unionRect(rects: number[][]): number[] {
+  return [Math.min(...rects.map((r) => r[0])), Math.min(...rects.map((r) => r[1])), Math.max(...rects.map((r) => r[2])), Math.max(...rects.map((r) => r[3]))];
+}
+
 function overlapRatio(a: number[], b: number[]): number {
   const w = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
   const hh = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
