@@ -17,7 +17,7 @@ import {
   type OutlineAnchor,
   type PaperOutline,
 } from "./outline-schema";
-import { figureRegion, paragraphRange, unionRects, type Rect } from "./outline-geometry";
+import { figureRegion, paragraphBox, paragraphRange, unionRects, type Rect } from "./outline-geometry";
 import { getItem, getMainAttachment, getPaperText, paperKey, paperMetadata, type PaperRef } from "./paper";
 import { getPageData } from "./reader-utils";
 import { charsText } from "./annotate";
@@ -269,10 +269,9 @@ export async function resolveAnchor(reader: any, anchor: OutlineAnchor): Promise
         const m = findQuote(chars, anchor.quote, index);
         if (m) {
           const [ps, pe] = paragraphRange(chars, m[0], m[1]);
-          const lines = getRangeRects(chars, ps, pe);
           region = {
             pageIndex,
-            box: unionRects(lines),
+            box: paragraphBox(chars, ps, pe, m[0], m[1]) ?? unionRects(getRangeRects(chars, ps, pe)),
             focus: getRangeRects(chars, m[0], m[1]),
             text: charsText(chars, m[0], m[1]),
             start: m[0],
