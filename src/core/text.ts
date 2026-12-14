@@ -186,6 +186,22 @@ export function findQuote(chars: PdfChar[], quote: string, index?: { text: strin
   const idx = index || buildCharIndex(chars);
   const q = normalizeForMatch(quote).replace(/…|\.\.\./g, "");
   if (q.length < 3) return null;
+  const hit = searchIndex(idx, q);
+  if (hit || !q.includes("-")) return hit;
+  // Hyphens may differ between the quote and the page (a compound word broken at a line end
+  // loses its hyphen in the index): retry with hyphens ignored on both sides, like the
+  // page-level check that accepted the quote.
+  const bare = { text: "", map: [] as number[] };
+  for (let i = 0; i < idx.text.length; i++) {
+    if (idx.text[i] === "-") continue;
+    bare.text += idx.text[i];
+    bare.map.push(idx.map[i]);
+  }
+  return searchIndex(bare, q.replace(/-/g, ""));
+}
+
+function searchIndex(idx: { text: string; map: number[] }, q: string): [number, number] | null {
+  if (q.length < 3) return null;
   let pos = idx.text.indexOf(q);
   if (pos !== -1) return [idx.map[pos], idx.map[pos + q.length - 1]];
   // Fuzzy: anchor on prefix and suffix
